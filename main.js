@@ -374,7 +374,7 @@ async function loop() {
   drawTracks(tracks);
 
   // Send tracks EVERY frame
-  sendTracks(tracks);
+  if (frameId % 3 === 0) sendTracks(tracks);
 
   requestAnimationFrame(loop);
 }
