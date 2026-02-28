@@ -1,0 +1,47 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>YOLOv8 WebGPU + ByteTrack (starter)</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Arial, sans-serif; margin: 16px; }
+    .row { display:flex; gap:12px; flex-wrap:wrap; align-items:center; margin-bottom:12px; }
+    button, select { padding: 10px 12px; font-size: 14px; }
+    canvas { width: min(1100px, 100%); border-radius: 12px; background:#000; display:block; }
+    video { display:none; }
+    .log { color:#333; font-size:13px; }
+    code { background:#f2f2f2; padding:2px 6px; border-radius:6px; }
+  </style>
+</head>
+<body>
+  <h2>YOLOv8 WebGPU + ByteTrack (starter)</h2>
+
+  <div class="row">
+    <button id="startBtn">Start camera</button>
+    <button id="stopBtn" disabled>Stop</button>
+
+    <label>
+      Target FPS:
+      <select id="fpsSelect">
+        <option value="30" selected>30</option>
+        <option value="24">24</option>
+        <option value="15">15</option>
+      </select>
+    </label>
+
+    <span class="log" id="status">idle</span>
+  </div>
+
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+
+  <p class="log">
+    Run with a local server: <code>python3 -m http.server 8000</code> then open
+    <code>http://localhost:8000</code>.
+    WebGPU works best in Chrome.
+  </p>
+
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

@@ -1,0 +1,416 @@
+// main.js
+// YOLOv8 (ONNX Runtime WebGPU) + ByteTrackLite + draw to canvas + send tracks[] EVERY frame over WebSocket.
+//
+// Files needed in same folder:
+// - index.html (loads this file)
+// - tracker.js (exports ByteTrackLite)
+// - yolov8n.onnx (model)
+//
+// Run:
+//   python3 -m http.server 8000
+// Open:
+//   http://localhost:8000
+//
+// WebSocket server default:
+//   ws://localhost:8080
+
+import * as ort from "https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.mjs";
+
+import { ByteTrackLite } from "./tracker.js";
+
+// --------- Config ----------
+const MODEL_URL = "./yolov8n.onnx"; // put your model file here
+
+// YOLO postprocess thresholds:
+const CONF_THRESH = 0.25;
+const NMS_IOU = 0.45;
+
+// Only keep class 0 = person for COCO YOLOv8
+const PERSON_CLASS = 0;
+
+// Tracker
+const tracker = new ByteTrackLite({
+  highThresh: 0.5,
+  lowThresh: 0.2,
+  iouThresh: 0.3,
+  maxLost: 45,
+});
+
+console.log("main.js loaded ✅");
+
+// WebSocket
+const WS_URL = "ws://localhost:8080";
+
+// --------- DOM ----------
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d", { alpha: false });
+
+const startBtn = document.getElementById("startBtn");
+const stopBtn = document.getElementById("stopBtn");
+const fpsSelect = document.getElementById("fpsSelect");
+const statusEl = document.getElementById("status");
+
+// --------- WebSocket State ----------
+let ws = null;
+let frameId = 0;
+
+function connectWS(url = WS_URL) {
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  ws = new WebSocket(url);
+
+  ws.onopen = () => console.log("WS connected:", url);
+  ws.onerror = (e) => console.error("WS error:", e);
+  ws.onclose = () => console.log("WS closed");
+}
+
+function closeWS() {
+  if (ws) {
+    try { ws.close(); } catch {}
+  }
+  ws = null;
+}
+
+function sendTracks(tracks) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+  const payload = {
+    ts: Date.now(),
+    frame_id: frameId++,
+    tracks: tracks.map(t => ({
+      id: t.id,
+      bbox: t.bbox,     // [x1,y1,x2,y2] in pixels (canvas coords)
+      score: t.score,
+      cls: t.cls
+    }))
+  };
+
+  ws.send(JSON.stringify(payload));
+}
+
+// --------- Utils ----------
+function setStatus(s) { statusEl.textContent = s; }
+
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+function iou(a, b) {
+  const x1 = Math.max(a[0], b[0]);
+  const y1 = Math.max(a[1], b[1]);
+  const x2 = Math.min(a[2], b[2]);
+  const y2 = Math.min(a[3], b[3]);
+  const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+  const areaA = Math.max(0, a[2] - a[0]) * Math.max(0, a[3] - a[1]);
+  const areaB = Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
+  const union = areaA + areaB - inter;
+  return union <= 0 ? 0 : inter / union;
+}
+
+function nms(boxes, scores, iouThresh) {
+  // Greedy NMS
+  const idxs = scores
+    .map((s, i) => [s, i])
+    .sort((a, b) => b[0] - a[0])
+    .map(x => x[1]);
+
+  const keep = [];
+  while (idxs.length) {
+    const cur = idxs.shift();
+    keep.push(cur);
+    const rest = [];
+    for (const j of idxs) {
+      if (iou(boxes[cur], boxes[j]) < iouThresh) rest.push(j);
+    }
+    idxs.splice(0, idxs.length, ...rest);
+  }
+  return keep;
+}
+
+// Letterbox resize to square input (YOLOv8 expects e.g. 640x640)
+function letterboxToSquare(imageData, targetSize = 640) {
+  const srcW = imageData.width;
+  const srcH = imageData.height;
+  const scale = Math.min(targetSize / srcW, targetSize / srcH);
+  const newW = Math.round(srcW * scale);
+  const newH = Math.round(srcH * scale);
+
+  const off = document.createElement("canvas");
+  off.width = targetSize;
+  off.height = targetSize;
+  const octx = off.getContext("2d");
+
+  // fill with gray (YOLO letterbox style)
+  octx.fillStyle = "#808080";
+  octx.fillRect(0, 0, targetSize, targetSize);
+
+  const dx = Math.floor((targetSize - newW) / 2);
+  const dy = Math.floor((targetSize - newH) / 2);
+
+  // put original into tmp canvas so drawImage scales correctly
+  const tmp = document.createElement("canvas");
+  tmp.width = srcW;
+  tmp.height = srcH;
+  tmp.getContext("2d").putImageData(imageData, 0, 0);
+
+  octx.drawImage(tmp, 0, 0, srcW, srcH, dx, dy, newW, newH);
+
+  const boxed = octx.getImageData(0, 0, targetSize, targetSize);
+  return { boxed, scale, dx, dy, targetSize, srcW, srcH, newW, newH };
+}
+
+function imageDataToTensor(boxedImageData) {
+  // RGBA Uint8ClampedArray -> Float32 [1,3,H,W] normalized 0..1
+  const { data, width: W, height: H } = boxedImageData;
+  const float = new Float32Array(1 * 3 * H * W);
+
+  // Fill CHW
+  let p = 0;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4;
+      const r = data[i] / 255;
+      const g = data[i + 1] / 255;
+      const b = data[i + 2] / 255;
+
+      float[p + 0 * H * W] = r;
+      float[p + 1 * H * W] = g;
+      float[p + 2 * H * W] = b;
+      p++;
+    }
+  }
+
+  return new ort.Tensor("float32", float, [1, 3, H, W]);
+}
+
+// YOLOv8 output decoder (supports common output layouts)
+function decodeYolo(outputTensor, meta, confThresh) {
+  // Common YOLOv8 ONNX output:
+  //  - [1, 84, 8400] (cx,cy,w,h + 80 class scores)
+  //  - OR [1, 8400, 84]
+  const data = outputTensor.data;
+  const dims = outputTensor.dims;
+
+  let num, stride, transposed = false;
+
+  if (dims.length === 3 && dims[1] < dims[2]) {
+    // [1, 84, 8400]
+    stride = dims[1];
+    num = dims[2];
+    transposed = false;
+  } else if (dims.length === 3 && dims[1] > dims[2]) {
+    // [1, 8400, 84]
+    num = dims[1];
+    stride = dims[2];
+    transposed = true;
+  } else {
+    throw new Error(`Unsupported YOLO output shape: ${dims.join("x")}`);
+  }
+
+  const dets = [];
+
+  for (let i = 0; i < num; i++) {
+    const get = (k) => {
+      if (!transposed) return data[k * num + i];
+      return data[i * stride + k];
+    };
+
+    const cx = get(0);
+    const cy = get(1);
+    const w = get(2);
+    const h = get(3);
+
+    let bestCls = -1;
+    let bestScore = 0;
+    for (let c = 4; c < stride; c++) {
+      const s = get(c);
+      if (s > bestScore) {
+        bestScore = s;
+        bestCls = c - 4;
+      }
+    }
+
+    if (bestScore < confThresh) continue;
+
+    // model coords -> letterbox coords
+    const x1 = cx - w / 2;
+    const y1 = cy - h / 2;
+    const x2 = cx + w / 2;
+    const y2 = cy + h / 2;
+
+    // Undo letterbox: (x - dx)/scale
+    const ox1 = (x1 - meta.dx) / meta.scale;
+    const oy1 = (y1 - meta.dy) / meta.scale;
+    const ox2 = (x2 - meta.dx) / meta.scale;
+    const oy2 = (y2 - meta.dy) / meta.scale;
+
+    // Clamp to frame size
+    const bx1 = clamp(ox1, 0, meta.srcW);
+    const by1 = clamp(oy1, 0, meta.srcH);
+    const bx2 = clamp(ox2, 0, meta.srcW);
+    const by2 = clamp(oy2, 0, meta.srcH);
+
+    dets.push({
+      bbox: [bx1, by1, bx2, by2],
+      score: bestScore,
+      cls: bestCls,
+    });
+  }
+
+  return dets;
+}
+
+// --------- Main ----------
+let session = null;
+let running = false;
+let lastFrameTs = 0;
+
+async function initOrt() {
+  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.simd = true;
+
+  setStatus("loading model (WebGPU)...");
+  session = await ort.InferenceSession.create(MODEL_URL, {
+    executionProviders: ["webgpu"],
+    graphOptimizationLevel: "all",
+  });
+
+  setStatus("model loaded ✅");
+}
+
+async function startCamera() {
+  const fps = Number(fpsSelect.value);
+
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: {
+      width: { ideal: 1280 },
+      height: { ideal: 720 },
+      frameRate: { ideal: fps, max: fps }
+    }
+  });
+
+  video.srcObject = stream;
+  await new Promise(r => (video.onloadedmetadata = () => r()));
+  await video.play();
+
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+}
+
+function stopCamera() {
+  const s = video.srcObject;
+  if (s) {
+    for (const t of s.getTracks()) t.stop();
+  }
+  video.srcObject = null;
+}
+
+function drawTracks(tracks) {
+  ctx.lineWidth = 2;
+  ctx.font = "16px system-ui";
+
+  for (const t of tracks) {
+    const [x1, y1, x2, y2] = t.bbox;
+
+    ctx.strokeStyle = "lime";
+    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+
+    const label = `ID ${t.id} ${(t.score * 100).toFixed(0)}%`;
+    const tw = ctx.measureText(label).width;
+
+    ctx.fillStyle = "rgba(0,0,0,0.6)";
+    ctx.fillRect(x1, Math.max(0, y1 - 22), tw + 8, 22);
+
+    ctx.fillStyle = "white";
+    ctx.fillText(label, x1 + 4, Math.max(16, y1 - 6));
+  }
+}
+
+async function loop() {
+  if (!running) return;
+
+  // FPS throttle
+  const targetFps = Number(fpsSelect.value);
+  const now = performance.now();
+  const minDt = 1000 / targetFps;
+  if (now - lastFrameTs < minDt) {
+    requestAnimationFrame(loop);
+    return;
+  }
+  lastFrameTs = now;
+
+  // Draw current video frame
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+  // Get pixels
+  const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
+
+  // Preprocess
+  const meta = letterboxToSquare(frame, 640);
+  const inputTensor = imageDataToTensor(meta.boxed);
+
+  // Inference
+  const feeds = { [session.inputNames[0]]: inputTensor };
+  const results = await session.run(feeds);
+  const outTensor = results[session.outputNames[0]];
+
+  // Decode
+  let dets = decodeYolo(outTensor, meta, CONF_THRESH);
+
+  // Only persons
+  dets = dets.filter(d => d.cls === PERSON_CLASS);
+
+  // NMS
+  const boxes = dets.map(d => d.bbox);
+  const scores = dets.map(d => d.score);
+  const keepIdx = nms(boxes, scores, NMS_IOU);
+  const finalDets = keepIdx.map(i => dets[i]);
+
+  // Track
+  const tracks = tracker.update(finalDets);
+
+  // Draw overlays
+  drawTracks(tracks);
+
+  // Send tracks EVERY frame
+  sendTracks(tracks);
+
+  requestAnimationFrame(loop);
+}
+
+// --------- UI handlers ----------
+startBtn.onclick = async () => {
+  try {
+    startBtn.disabled = true;
+    stopBtn.disabled = false;
+    running = true;
+    frameId = 0;
+
+    // Connect WebSocket (non-blocking)
+    connectWS(WS_URL);
+
+    if (!session) await initOrt();
+    await startCamera();
+
+    setStatus("running...");
+    requestAnimationFrame(loop);
+  } catch (e) {
+    console.error(e);
+    setStatus("error: " + e.message);
+    running = false;
+    startBtn.disabled = false;
+    stopBtn.disabled = true;
+    stopCamera();
+    closeWS();
+  }
+};
+
+stopBtn.onclick = () => {
+  running = false;
+  startBtn.disabled = false;
+  stopBtn.disabled = true;
+  setStatus("stopped");
+  stopCamera();
+  closeWS();
+};
