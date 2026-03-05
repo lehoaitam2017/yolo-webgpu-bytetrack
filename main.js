@@ -70,12 +70,14 @@ const ctx = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
 
 const startBtn = document.getElementById("startBtn");
 const stopBtn = document.getElementById("stopBtn");
+const fileInput = document.getElementById("fileInput");
 const fpsSelect = document.getElementById("fpsSelect");
 const statusEl = document.getElementById("status");
 
 // --------- WebSocket State ----------
 let ws = null;
 let frameId = 0;
+let currentVideoUrl = null;
 
 // --------- ReID State ----------
 let reidSession = null;
@@ -656,12 +658,35 @@ async function startCamera() {
   canvas.height = video.videoHeight;
 }
 
+async function startVideoFile(file) {
+  if (currentVideoUrl) {
+    URL.revokeObjectURL(currentVideoUrl);
+    currentVideoUrl = null;
+  }
+
+  currentVideoUrl = URL.createObjectURL(file);
+  video.srcObject = null;
+  video.src = currentVideoUrl;
+  video.loop = true;
+  await new Promise(r => (video.onloadedmetadata = () => r()));
+  await video.play();
+
+  canvas.width = video.videoWidth;
+  canvas.height = video.videoHeight;
+}
+
 function stopCamera() {
   const s = video.srcObject;
   if (s) {
     for (const t of s.getTracks()) t.stop();
   }
   video.srcObject = null;
+  if (currentVideoUrl) {
+    URL.revokeObjectURL(currentVideoUrl);
+    currentVideoUrl = null;
+  }
+  video.pause();
+  video.removeAttribute("src");
 }
 
 function drawTracks(tracks) {
@@ -769,7 +794,11 @@ startBtn.onclick = async () => {
     if (!session) await initOrt();
     if (reidEnabled && !reidSession) await initReid();
     if (faceEnabled && !faceSession) await initFace();
-    await startCamera();
+    if (fileInput?.files?.length) {
+      await startVideoFile(fileInput.files[0]);
+    } else {
+      await startCamera();
+    }
 
     setStatus("running...");
     requestAnimationFrame(loop);
