@@ -38,8 +38,8 @@ const tracker = new ByteTrackLite({
 
 console.log("main.js loaded ✅");
 
-// WebSocket (optional; disabled by default because server.js is HTTP-only)
-const ENABLE_WS = false;
+// WebSocket (enabled; server.js supports WS)
+const ENABLE_WS = true;
 const WS_URL = "ws://localhost:8080";
 
 // --------- DOM ----------
@@ -79,6 +79,7 @@ function closeWS() {
 
 async function sendTracks(tracks) {
   const payload = {
+    type: "tracks",
     ts: Date.now(),
     frame_id: frameId++,
     tracks: tracks.map(t => ({
@@ -90,6 +91,10 @@ async function sendTracks(tracks) {
   };
 
   try {
+    if (ENABLE_WS && ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+      return;
+    }
     await fetch("http://127.0.0.1:8080/tracks", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
