@@ -26,6 +26,12 @@
 
 4. Click "Start camera" and allow camera access.
 
+## Inspect ONNX models
+Run the helper script to print model input/output specs:
+```bash
+python3 model-inspect.py path/to/model.onnx
+```
+
 ## Notes
 - The UI sends tracking data over WebSocket when connected and falls back to HTTP.
 - `Target FPS` controls how many frames per second are processed (lower = less CPU/GPU).
