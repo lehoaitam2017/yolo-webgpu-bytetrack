@@ -22,7 +22,7 @@ app.post("/tracks", (req, res) => {
 
 const server = http.createServer(app);
 const wss = new WebSocket.Server({
-  server,
+  port: 8081,
   perMessageDeflate: true,
 });
 
@@ -53,4 +53,5 @@ wss.on("error", (err) => {
   console.warn("WS server error", err.message);
 });
 
-server.listen(8080, () => console.log("HTTP/WS server listening on http://127.0.0.1:8080"));
+server.listen(8080, () => console.log("HTTP server listening on http://127.0.0.1:8080"));
+console.log("WS server listening on ws://127.0.0.1:8081");

@@ -40,7 +40,7 @@ console.log("main.js loaded ✅");
 
 // WebSocket (enabled; server.js supports WS)
 const ENABLE_WS = true;
-const WS_URL = "ws://localhost:8080";
+const WS_URL = "ws://127.0.0.1:8081";
 
 // --------- DOM ----------
 const video = document.getElementById("video");
