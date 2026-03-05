@@ -56,10 +56,6 @@ const statusEl = document.getElementById("status");
 // --------- WebSocket State ----------
 let ws = null;
 let frameId = 0;
-const HOLD_SECONDS = 5;
-const SMOOTH_ALPHA = 0.7;
-const MATCH_IOU = 0.5;
-const boxCache = new Map();
 
 function connectWS(url = WS_URL) {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
@@ -372,69 +368,6 @@ function drawTracks(tracks) {
   }
 }
 
-function smoothBbox(prev, next, alpha) {
-  const out = [];
-  for (let i = 0; i < 4; i++) {
-    out[i] = prev[i] * alpha + next[i] * (1 - alpha);
-  }
-  return out;
-}
-
-function findBestCacheMatch(bbox, usedIds) {
-  let bestId = null;
-  let bestIou = 0;
-  for (const [id, info] of boxCache) {
-    if (usedIds.has(id)) continue;
-    const v = iou(info.bbox, bbox);
-    if (v > bestIou) {
-      bestIou = v;
-      bestId = id;
-    }
-  }
-  return bestIou >= MATCH_IOU ? bestId : null;
-}
-
-function updateBoxCache(tracks, curFrameId, holdFrames) {
-  const usedIds = new Set();
-  for (const t of tracks) {
-    const matchId = findBestCacheMatch(t.bbox, usedIds);
-    const id = matchId ?? t.id;
-    usedIds.add(id);
-
-    const existing = boxCache.get(id);
-    const now = Date.now();
-    const firstSeenTs = existing?.firstSeenTs ?? now;
-    const lastSeenTs = now;
-    const bbox = existing ? smoothBbox(existing.bbox, t.bbox, SMOOTH_ALPHA) : t.bbox;
-
-    boxCache.set(id, {
-      id,
-      bbox,
-      score: t.score,
-      cls: t.cls,
-      state: t.state,
-      firstSeenTs,
-      lastSeenTs,
-      lastSeenFrame: curFrameId,
-    });
-  }
-
-  for (const [id, info] of boxCache) {
-    if (curFrameId - info.lastSeenFrame > holdFrames) {
-      boxCache.delete(id);
-    }
-  }
-}
-
-function getHeldTracks(curFrameId, holdFrames) {
-  const held = [];
-  for (const info of boxCache.values()) {
-    if (curFrameId - info.lastSeenFrame <= holdFrames) {
-      held.push(info);
-    }
-  }
-  return held;
-}
 
 async function loop() {
   if (!running) return;
@@ -480,12 +413,9 @@ async function loop() {
 
   // Track
   const tracks = tracker.update(finalDets);
-  const holdFrames = Math.max(1, Math.round(HOLD_SECONDS * targetFps));
-  updateBoxCache(tracks, curFrameId, holdFrames);
-  const heldTracks = getHeldTracks(curFrameId, holdFrames);
 
   // Draw overlays
-  drawTracks(heldTracks);
+  drawTracks(tracks);
 
   // Send tracks EVERY frame
   if (curFrameId % 3 === 0) sendTracks(tracks, curFrameId);
