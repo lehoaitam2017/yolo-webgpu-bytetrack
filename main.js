@@ -45,7 +45,7 @@ const WS_URL = "ws://127.0.0.1:8081";
 // --------- DOM ----------
 const video = document.getElementById("video");
 const canvas = document.getElementById("canvas");
-const ctx = canvas.getContext("2d", { alpha: false });
+const ctx = canvas.getContext("2d", { alpha: false, willReadFrequently: true });
 
 const startBtn = document.getElementById("startBtn");
 const stopBtn = document.getElementById("stopBtn");
@@ -77,11 +77,11 @@ function closeWS() {
   ws = null;
 }
 
-async function sendTracks(tracks) {
+async function sendTracks(tracks, id) {
   const payload = {
     type: "tracks",
     ts: Date.now(),
-    frame_id: frameId++,
+    frame_id: id,
     tracks: tracks.map(t => ({
       id: t.id,
       bbox: t.bbox,
@@ -230,10 +230,20 @@ function decodeYolo(outputTensor, meta, confThresh) {
       return data[i * stride + k];
     };
 
-    const cx = get(0);
-    const cy = get(1);
-    const w = get(2);
-    const h = get(3);
+    let cx = get(0);
+    let cy = get(1);
+    let w = get(2);
+    let h = get(3);
+
+    // Some exports output normalized box coords in 0..1.
+    const looksNormalized = Math.max(cx, cy, w, h) <= 2;
+    if (looksNormalized) {
+      const s = meta.targetSize;
+      cx *= s;
+      cy *= s;
+      w *= s;
+      h *= s;
+    }
 
     let bestCls = -1;
     let bestScore = 0;
@@ -284,13 +294,21 @@ async function initOrt() {
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.simd = true;
 
-  setStatus("loading model (WebGPU)...");
-  session = await ort.InferenceSession.create(MODEL_URL, {
-    executionProviders: ["webgpu"],
-    graphOptimizationLevel: "all",
-  });
-
-  setStatus("model loaded ✅");
+  setStatus("loading model...");
+  try {
+    session = await ort.InferenceSession.create(MODEL_URL, {
+      executionProviders: ["webgpu"],
+      graphOptimizationLevel: "all",
+    });
+    setStatus("model loaded (WebGPU) ✅");
+  } catch (e) {
+    console.warn("WebGPU init failed, falling back to WASM", e);
+    session = await ort.InferenceSession.create(MODEL_URL, {
+      executionProviders: ["wasm"],
+      graphOptimizationLevel: "all",
+    });
+    setStatus("model loaded (WASM) ✅");
+  }
 }
 
 async function startCamera() {
@@ -345,6 +363,8 @@ function drawTracks(tracks) {
 async function loop() {
   if (!running) return;
 
+  const curFrameId = frameId++;
+
   // FPS throttle
   const targetFps = Number(fpsSelect.value);
   const now = performance.now();
@@ -389,7 +409,7 @@ async function loop() {
   drawTracks(tracks);
 
   // Send tracks EVERY frame
-  if (frameId % 3 === 0) sendTracks(tracks);
+  if (curFrameId % 3 === 0) sendTracks(tracks, curFrameId);
 
   requestAnimationFrame(loop);
 }
