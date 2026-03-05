@@ -30,10 +30,10 @@ const PERSON_CLASS = 0;
 
 // Tracker
 const tracker = new ByteTrackLite({
-  highThresh: 0.5,
-  lowThresh: 0.2,
-  iouThresh: 0.3,
-  maxLost: 60,
+  highThresh: 0.45,
+  lowThresh: 0.15,
+  iouThresh: 0.2,
+  maxLost: 180,
 });
 
 console.log("main.js loaded ✅");
@@ -55,6 +55,8 @@ const statusEl = document.getElementById("status");
 // --------- WebSocket State ----------
 let ws = null;
 let frameId = 0;
+const HOLD_SECONDS = 5;
+const boxCache = new Map();
 
 function connectWS(url = WS_URL) {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
@@ -347,8 +349,7 @@ function drawTracks(tracks) {
     const [x1, y1, x2, y2] = t.bbox;
 
     const isLost = t.state === "lost";
-    const alpha = isLost ? 0.35 : 1.0;
-    ctx.strokeStyle = `rgba(0,255,0,${alpha})`;
+    ctx.strokeStyle = "lime";
     ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
 
     const first = t.firstSeenTs ?? (t.firstSeenTs = Date.now());
@@ -359,12 +360,42 @@ function drawTracks(tracks) {
     const label = `ID ${t.id} ${seconds}s ${(t.score * 100).toFixed(0)}%`;
     const tw = ctx.measureText(label).width;
 
-    ctx.fillStyle = `rgba(0,0,0,${isLost ? 0.4 : 0.6})`;
+    ctx.fillStyle = "rgba(0,0,0,0.6)";
     ctx.fillRect(x1, Math.max(0, y1 - 22), tw + 8, 22);
 
-    ctx.fillStyle = `rgba(255,255,255,${alpha})`;
+    ctx.fillStyle = "white";
     ctx.fillText(label, x1 + 4, Math.max(16, y1 - 6));
   }
+}
+
+function updateBoxCache(tracks, curFrameId, holdFrames) {
+  for (const t of tracks) {
+    boxCache.set(t.id, {
+      bbox: t.bbox,
+      score: t.score,
+      cls: t.cls,
+      state: t.state,
+      firstSeenTs: t.firstSeenTs,
+      lastSeenTs: t.lastSeenTs,
+      lastSeenFrame: curFrameId,
+    });
+  }
+
+  for (const [id, info] of boxCache) {
+    if (curFrameId - info.lastSeenFrame > holdFrames) {
+      boxCache.delete(id);
+    }
+  }
+}
+
+function getHeldTracks(curFrameId, holdFrames) {
+  const held = [];
+  for (const info of boxCache.values()) {
+    if (curFrameId - info.lastSeenFrame <= holdFrames) {
+      held.push(info);
+    }
+  }
+  return held;
 }
 
 async function loop() {
@@ -411,9 +442,12 @@ async function loop() {
 
   // Track
   const tracks = tracker.update(finalDets);
+  const holdFrames = Math.max(1, Math.round(HOLD_SECONDS * targetFps));
+  updateBoxCache(tracks, curFrameId, holdFrames);
+  const heldTracks = getHeldTracks(curFrameId, holdFrames);
 
   // Draw overlays
-  drawTracks(tracks);
+  drawTracks(heldTracks);
 
   // Send tracks EVERY frame
   if (curFrameId % 3 === 0) sendTracks(tracks, curFrameId);
