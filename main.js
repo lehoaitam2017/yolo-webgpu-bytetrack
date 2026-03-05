@@ -125,6 +125,9 @@ function cropTrackImage(videoEl, bbox) {
   off.height = h;
   const octx = off.getContext("2d");
   octx.drawImage(videoEl, sx, sy, w, h, 0, 0, w, h);
+  octx.lineWidth = 2;
+  octx.strokeStyle = "lime";
+  octx.strokeRect(0, 0, w, h);
   return off.toDataURL("image/jpeg", 0.6);
 }
 
