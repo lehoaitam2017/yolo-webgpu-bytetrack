@@ -354,9 +354,10 @@ function drawTracks(tracks) {
     ctx.strokeStyle = "lime";
     ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
 
-    const first = t.firstSeenTs ?? Date.now();
-    const last = t.lastSeenTs ?? Date.now();
-    const seconds = Math.max(0, Math.floor((last - first) / 1000));
+    const now = Date.now();
+    if (t.firstSeenTs == null) t.firstSeenTs = now;
+    t.lastSeenTs = now;
+    const seconds = Math.max(0, Math.floor((t.lastSeenTs - t.firstSeenTs) / 1000));
     const label = `ID ${t.id} ${seconds}s ${(t.score * 100).toFixed(0)}%`;
     const tw = ctx.measureText(label).width;
 
