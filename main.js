@@ -23,7 +23,7 @@ const MODEL_URL = "./yolov8n.onnx"; // put your model file here
 const INPUT_SIZE = 640;
 
 // YOLO postprocess thresholds:
-const CONF_THRESH = 0.25;
+const CONF_THRESH = 0.8;
 const NMS_IOU = 0.45;
 
 // Only keep class 0 = person for COCO YOLOv8
