@@ -37,6 +37,13 @@ const tracker = new ByteTrackLite({
   maxLost: 300,
 });
 
+// Simple appearance ReID (offline, no extra model)
+const REID_ENABLED = true;
+const REID_IMAGE_SIZE = 32;
+const REID_MATCH_THRESHOLD = 0.9;
+const REID_UPDATE_EVERY_FRAMES = 10;
+const REID_GALLERY_TTL_MS = 20000;
+
 console.log("main.js loaded ✅");
 
 // WebSocket (enabled; server.js supports WS)
@@ -56,6 +63,15 @@ const statusEl = document.getElementById("status");
 // --------- WebSocket State ----------
 let ws = null;
 let frameId = 0;
+
+// --------- ReID State ----------
+const reidCanvas = document.createElement("canvas");
+reidCanvas.width = REID_IMAGE_SIZE;
+reidCanvas.height = REID_IMAGE_SIZE;
+const reidCtx = reidCanvas.getContext("2d", { willReadFrequently: true });
+const reidIdByTrackId = new Map();
+const reidGallery = new Map(); // reidId -> { vec, lastSeen }
+let nextReidId = 1;
 
 function connectWS(url = WS_URL) {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
@@ -78,9 +94,113 @@ function closeWS() {
   ws = null;
 }
 
+function normalizeVec(v) {
+  let sum = 0;
+  for (let i = 0; i < v.length; i++) sum += v[i] * v[i];
+  if (sum <= 0) return v;
+  const inv = 1 / Math.sqrt(sum);
+  for (let i = 0; i < v.length; i++) v[i] *= inv;
+  return v;
+}
+
+function cosineSim(a, b) {
+  let dot = 0;
+  for (let i = 0; i < a.length; i++) dot += a[i] * b[i];
+  return dot;
+}
+
+function getAppearanceVector(bbox) {
+  if (!video.videoWidth || !video.videoHeight) return null;
+  const [x1, y1, x2, y2] = bbox;
+  const sx = Math.max(0, Math.floor(x1));
+  const sy = Math.max(0, Math.floor(y1));
+  const sw = Math.max(1, Math.floor(x2 - x1));
+  const sh = Math.max(1, Math.floor(y2 - y1));
+  const w = Math.min(sw, video.videoWidth - sx);
+  const h = Math.min(sh, video.videoHeight - sy);
+  if (w <= 0 || h <= 0) return null;
+
+  reidCtx.drawImage(video, sx, sy, w, h, 0, 0, REID_IMAGE_SIZE, REID_IMAGE_SIZE);
+  const data = reidCtx.getImageData(0, 0, REID_IMAGE_SIZE, REID_IMAGE_SIZE).data;
+  const bins = new Float32Array(24);
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    bins[Math.floor(r / 32)] += 1;
+    bins[8 + Math.floor(g / 32)] += 1;
+    bins[16 + Math.floor(b / 32)] += 1;
+  }
+  let sum = 0;
+  for (let i = 0; i < bins.length; i++) sum += bins[i];
+  if (sum <= 0) return null;
+  for (let i = 0; i < bins.length; i++) bins[i] /= sum;
+  return normalizeVec(bins);
+}
+
+function updateGallery(reidId, vec, now) {
+  const existing = reidGallery.get(reidId);
+  if (!existing) {
+    reidGallery.set(reidId, { vec, lastSeen: now });
+    return;
+  }
+  const mixed = new Float32Array(vec.length);
+  for (let i = 0; i < vec.length; i++) {
+    mixed[i] = existing.vec[i] * 0.8 + vec[i] * 0.2;
+  }
+  reidGallery.set(reidId, { vec: normalizeVec(mixed), lastSeen: now });
+}
+
+function findBestReid(vec) {
+  let bestId = null;
+  let bestScore = -1;
+  for (const [id, info] of reidGallery) {
+    const score = cosineSim(vec, info.vec);
+    if (score > bestScore) {
+      bestScore = score;
+      bestId = id;
+    }
+  }
+  return bestScore >= REID_MATCH_THRESHOLD ? bestId : null;
+}
+
+function pruneReidGallery(now) {
+  for (const [id, info] of reidGallery) {
+    if (now - info.lastSeen > REID_GALLERY_TTL_MS) {
+      reidGallery.delete(id);
+    }
+  }
+}
+
+function assignReidIds(tracks, curFrameId) {
+  if (!REID_ENABLED) return tracks;
+  const now = Date.now();
+  for (const t of tracks) {
+    let reidId = reidIdByTrackId.get(t.id);
+    const shouldUpdate = curFrameId % REID_UPDATE_EVERY_FRAMES === 0;
+    if (!reidId || shouldUpdate) {
+      const vec = getAppearanceVector(t.bbox);
+      if (vec) {
+        if (!reidId) {
+          const match = findBestReid(vec);
+          reidId = match ?? nextReidId++;
+          reidIdByTrackId.set(t.id, reidId);
+        }
+        updateGallery(reidId, vec, now);
+      } else if (!reidId) {
+        reidId = nextReidId++;
+        reidIdByTrackId.set(t.id, reidId);
+      }
+    }
+    t.displayId = reidId ?? t.id;
+  }
+  pruneReidGallery(now);
+  return tracks;
+}
+
 async function sendTracks(tracks, id) {
   const trackPayloads = tracks.map(t => ({
-    id: t.id,
+    id: t.displayId ?? t.id,
     bbox: t.bbox,
     score: t.score,
     cls: t.cls,
@@ -380,7 +500,8 @@ function drawTracks(tracks) {
     if (t.firstSeenTs == null) t.firstSeenTs = now;
     t.lastSeenTs = now;
     const seconds = Math.max(0, Math.floor((t.lastSeenTs - t.firstSeenTs) / 1000));
-    const label = `ID ${t.id} ${seconds}s ${(t.score * 100).toFixed(0)}%`;
+    const displayId = t.displayId ?? t.id;
+    const label = `ID ${displayId} ${seconds}s ${(t.score * 100).toFixed(0)}%`;
     const tw = ctx.measureText(label).width;
 
     ctx.fillStyle = "rgba(0,0,0,0.6)";
@@ -442,7 +563,7 @@ async function loop() {
   const finalDets = keepIdx.map(i => dets[i]);
 
   // Track
-  const tracks = tracker.update(finalDets);
+  const tracks = assignReidIds(tracker.update(finalDets), curFrameId);
 
   // Draw overlays
   drawTracks(tracks);
