@@ -40,13 +40,22 @@ const tracker = new ByteTrackLite({
 // ReID (ONNX, offline model file)
 const REID_ENABLED = true;
 const REID_MODEL_URL = "./reid.onnx";
-const REID_INPUT_W = 64;
-const REID_INPUT_H = 128;
-const REID_MEAN = [0.5, 0.5, 0.5];
-const REID_STD = [0.5, 0.5, 0.5];
+const REID_INPUT_W = 224;
+const REID_INPUT_H = 224;
+const REID_MEAN = [0.485, 0.456, 0.406];
+const REID_STD = [0.229, 0.224, 0.225];
 const REID_MATCH_THRESHOLD = 0.8;
 const REID_UPDATE_EVERY_FRAMES = 10;
 const REID_GALLERY_TTL_MS = 20000;
+
+// Face-based grouping (FaceNet, offline model file)
+const FACE_REID_ENABLED = true;
+const FACE_MODEL_URL = "./faceNet.onnx";
+const FACE_INPUT_W = 160;
+const FACE_INPUT_H = 160;
+const FACE_MATCH_THRESHOLD = 0.6;
+const FACE_UPDATE_EVERY_FRAMES = 10;
+const FACE_GALLERY_TTL_MS = 30000;
 
 console.log("main.js loaded ✅");
 
@@ -79,6 +88,18 @@ const reidIdByTrackId = new Map();
 const reidGallery = new Map(); // reidId -> { vec, lastSeen }
 const trackIdLastEmbedFrame = new Map();
 let nextReidId = 1;
+
+// --------- Face ReID State ----------
+let faceSession = null;
+let faceEnabled = FACE_REID_ENABLED;
+const faceCanvas = document.createElement("canvas");
+faceCanvas.width = FACE_INPUT_W;
+faceCanvas.height = FACE_INPUT_H;
+const faceCtx = faceCanvas.getContext("2d", { willReadFrequently: true });
+const faceIdByTrackId = new Map();
+const faceGallery = new Map(); // faceId -> { vec, lastSeen }
+const trackIdLastFaceFrame = new Map();
+let nextFaceId = 1;
 
 function connectWS(url = WS_URL) {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
@@ -129,6 +150,19 @@ async function initReid() {
   }
 }
 
+async function initFace() {
+  try {
+    faceSession = await ort.InferenceSession.create(FACE_MODEL_URL, {
+      executionProviders: ["wasm"],
+      graphOptimizationLevel: "all",
+    });
+    console.log("Face model loaded ✅");
+  } catch (e) {
+    console.warn("Face model load failed, disabling face ReID", e);
+    faceEnabled = false;
+  }
+}
+
 function imageDataToReidTensor(imageData) {
   const { data, width: W, height: H } = imageData;
   const float = new Float32Array(1 * 3 * H * W);
@@ -146,6 +180,24 @@ function imageDataToReidTensor(imageData) {
     }
   }
   return new ort.Tensor("float32", float, [1, 3, H, W]);
+}
+
+function imageDataToFaceTensor(imageData) {
+  const { data, width: W, height: H } = imageData;
+  const float = new Float32Array(1 * H * W * 3);
+  let p = 0;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4;
+      const r = data[i] / 255;
+      const g = data[i + 1] / 255;
+      const b = data[i + 2] / 255;
+      float[p++] = (r - 0.5) / 0.5;
+      float[p++] = (g - 0.5) / 0.5;
+      float[p++] = (b - 0.5) / 0.5;
+    }
+  }
+  return new ort.Tensor("float32", float, [1, H, W, 3]);
 }
 
 async function getReidEmbedding(bbox) {
@@ -166,6 +218,38 @@ async function getReidEmbedding(bbox) {
   const feeds = { [reidSession.inputNames[0]]: input };
   const results = await reidSession.run(feeds);
   const outTensor = results[reidSession.outputNames[0]];
+  return normalizeVec(new Float32Array(outTensor.data));
+}
+
+function getFaceCrop(bbox) {
+  const [x1, y1, x2, y2] = bbox;
+  const w = x2 - x1;
+  const h = y2 - y1;
+  const fx1 = x1 + w * 0.2;
+  const fx2 = x2 - w * 0.2;
+  const fy1 = y1 + h * 0.05;
+  const fy2 = y1 + h * 0.45;
+  return [fx1, fy1, fx2, fy2];
+}
+
+async function getFaceEmbedding(bbox) {
+  if (!faceSession || !faceEnabled) return null;
+  if (!video.videoWidth || !video.videoHeight) return null;
+  const [x1, y1, x2, y2] = getFaceCrop(bbox);
+  const sx = Math.max(0, Math.floor(x1));
+  const sy = Math.max(0, Math.floor(y1));
+  const sw = Math.max(1, Math.floor(x2 - x1));
+  const sh = Math.max(1, Math.floor(y2 - y1));
+  const w = Math.min(sw, video.videoWidth - sx);
+  const h = Math.min(sh, video.videoHeight - sy);
+  if (w <= 0 || h <= 0) return null;
+
+  faceCtx.drawImage(video, sx, sy, w, h, 0, 0, FACE_INPUT_W, FACE_INPUT_H);
+  const imageData = faceCtx.getImageData(0, 0, FACE_INPUT_W, FACE_INPUT_H);
+  const input = imageDataToFaceTensor(imageData);
+  const feeds = { [faceSession.inputNames[0]]: input };
+  const results = await faceSession.run(feeds);
+  const outTensor = results[faceSession.outputNames[0]];
   return normalizeVec(new Float32Array(outTensor.data));
 }
 
@@ -203,6 +287,40 @@ function pruneReidGallery(now) {
   }
 }
 
+function updateFaceGallery(faceId, vec, now) {
+  const existing = faceGallery.get(faceId);
+  if (!existing) {
+    faceGallery.set(faceId, { vec, lastSeen: now });
+    return;
+  }
+  const mixed = new Float32Array(vec.length);
+  for (let i = 0; i < vec.length; i++) {
+    mixed[i] = existing.vec[i] * 0.8 + vec[i] * 0.2;
+  }
+  faceGallery.set(faceId, { vec: normalizeVec(mixed), lastSeen: now });
+}
+
+function findBestFace(vec) {
+  let bestId = null;
+  let bestScore = -1;
+  for (const [id, info] of faceGallery) {
+    const score = cosineSim(vec, info.vec);
+    if (score > bestScore) {
+      bestScore = score;
+      bestId = id;
+    }
+  }
+  return bestScore >= FACE_MATCH_THRESHOLD ? bestId : null;
+}
+
+function pruneFaceGallery(now) {
+  for (const [id, info] of faceGallery) {
+    if (now - info.lastSeen > FACE_GALLERY_TTL_MS) {
+      faceGallery.delete(id);
+    }
+  }
+}
+
 async function assignReidIds(tracks, curFrameId) {
   if (!reidEnabled || !reidSession) return tracks;
   const now = Date.now();
@@ -228,6 +346,34 @@ async function assignReidIds(tracks, curFrameId) {
     t.displayId = reidId ?? t.id;
   }
   pruneReidGallery(now);
+  return tracks;
+}
+
+async function assignFaceIds(tracks, curFrameId) {
+  if (!faceEnabled || !faceSession) return tracks;
+  const now = Date.now();
+  for (const t of tracks) {
+    let faceId = faceIdByTrackId.get(t.id);
+    const lastFrame = trackIdLastFaceFrame.get(t.id) ?? -Infinity;
+    const shouldUpdate = !faceId || (curFrameId - lastFrame) >= FACE_UPDATE_EVERY_FRAMES;
+    if (shouldUpdate) {
+      const vec = await getFaceEmbedding(t.bbox);
+      if (vec) {
+        if (!faceId) {
+          const match = findBestFace(vec);
+          faceId = match ?? nextFaceId++;
+          faceIdByTrackId.set(t.id, faceId);
+        }
+        updateFaceGallery(faceId, vec, now);
+        trackIdLastFaceFrame.set(t.id, curFrameId);
+      } else if (!faceId) {
+        faceId = nextFaceId++;
+        faceIdByTrackId.set(t.id, faceId);
+      }
+    }
+    t.displayId = faceId ?? t.displayId ?? t.id;
+  }
+  pruneFaceGallery(now);
   return tracks;
 }
 
@@ -596,7 +742,9 @@ async function loop() {
   const finalDets = keepIdx.map(i => dets[i]);
 
   // Track
-  const tracks = await assignReidIds(tracker.update(finalDets), curFrameId);
+  let tracks = tracker.update(finalDets);
+  tracks = await assignReidIds(tracks, curFrameId);
+  tracks = await assignFaceIds(tracks, curFrameId);
 
   // Draw overlays
   drawTracks(tracks);
@@ -620,6 +768,7 @@ startBtn.onclick = async () => {
 
     if (!session) await initOrt();
     if (reidEnabled && !reidSession) await initReid();
+    if (faceEnabled && !faceSession) await initFace();
     await startCamera();
 
     setStatus("running...");
