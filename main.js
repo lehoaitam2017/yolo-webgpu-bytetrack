@@ -33,7 +33,7 @@ const tracker = new ByteTrackLite({
   highThresh: 0.5,
   lowThresh: 0.2,
   iouThresh: 0.3,
-  maxLost: 45,
+  maxLost: 60,
 });
 
 console.log("main.js loaded ✅");
@@ -346,16 +346,23 @@ function drawTracks(tracks) {
   for (const t of tracks) {
     const [x1, y1, x2, y2] = t.bbox;
 
-    ctx.strokeStyle = "lime";
+    const isLost = t.state === "lost";
+    const alpha = isLost ? 0.35 : 1.0;
+    ctx.strokeStyle = `rgba(0,255,0,${alpha})`;
     ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
 
-    const label = `ID ${t.id} ${(t.score * 100).toFixed(0)}%`;
+    const first = t.firstSeenTs ?? (t.firstSeenTs = Date.now());
+    const last = t.lastSeenTs ?? Date.now();
+    const now = isLost ? last : Date.now();
+    if (!isLost) t.lastSeenTs = now;
+    const seconds = Math.max(0, Math.floor((now - first) / 1000));
+    const label = `ID ${t.id} ${seconds}s ${(t.score * 100).toFixed(0)}%`;
     const tw = ctx.measureText(label).width;
 
-    ctx.fillStyle = "rgba(0,0,0,0.6)";
+    ctx.fillStyle = `rgba(0,0,0,${isLost ? 0.4 : 0.6})`;
     ctx.fillRect(x1, Math.max(0, y1 - 22), tw + 8, 22);
 
-    ctx.fillStyle = "white";
+    ctx.fillStyle = `rgba(255,255,255,${alpha})`;
     ctx.fillText(label, x1 + 4, Math.max(16, y1 - 6));
   }
 }

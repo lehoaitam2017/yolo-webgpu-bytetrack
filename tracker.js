@@ -54,7 +54,7 @@ export class ByteTrackLite {
     highThresh = 0.5,
     lowThresh = 0.2,
     iouThresh = 0.3,
-    maxLost = 30, // frames to keep "lost" tracks before deleting
+    maxLost = 45, // frames to keep "lost" tracks before deleting
   } = {}) {
     this.highThresh = highThresh;
     this.lowThresh = lowThresh;
@@ -132,7 +132,7 @@ export class ByteTrackLite {
     // 3) prune tracks lost too long
     this.tracks = this.tracks.filter(t => t.lostFrames <= this.maxLost);
 
-    // return active tracks only
-    return this.tracks.filter(t => t.state === "active");
+    // return all tracks (active + lost) so UI can decide how to render
+    return this.tracks.slice();
   }
 }
