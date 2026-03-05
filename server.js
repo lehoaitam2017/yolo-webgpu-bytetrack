@@ -23,8 +23,8 @@ app.post("/tracks", (req, res) => {
 });
 
 const ACTIVE_TIMEOUT_MS = 5000;
-const SNAPSHOT_DIR = path.join(__dirname, "snapshots");
-fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
+const SNAPSHOT_BASE_DIR = path.join(__dirname, "snapshots");
+fs.mkdirSync(SNAPSHOT_BASE_DIR, { recursive: true });
 const tracksById = new Map();
 
 function formatTs(ts) {
@@ -40,13 +40,24 @@ function formatDuration(ms) {
   return `${pad(h)}:${pad(m)}:${pad(s)}`;
 }
 
+function getDailySessionDir(ts) {
+  const d = new Date(ts);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const dir = path.join(SNAPSHOT_BASE_DIR, `${yyyy}-${mm}-${dd}`);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
 function saveSnapshot(id, tag, ts, dataUrl) {
   if (!dataUrl || typeof dataUrl !== "string") return;
   const m = dataUrl.match(/^data:image\/jpeg;base64,(.+)$/);
   if (!m) return;
   const buf = Buffer.from(m[1], "base64");
   const safeId = String(id).replace(/[^a-zA-Z0-9_-]/g, "_");
-  const file = path.join(SNAPSHOT_DIR, `${safeId}_${tag}_${ts}.jpg`);
+  const sessionDir = getDailySessionDir(ts);
+  const file = path.join(sessionDir, `${safeId}_${tag}_${ts}.jpg`);
   fs.writeFile(file, buf, (err) => {
     if (err) console.warn("snapshot write failed", err.message);
   });
