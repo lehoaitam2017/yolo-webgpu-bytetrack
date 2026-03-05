@@ -16,9 +16,54 @@ app.use((req, res, next) => {
 
 app.post("/tracks", (req, res) => {
   const msg = req.body;
-  console.log("frame", msg.frame_id, "tracks:", msg.tracks?.length ?? 0);
+  handleTracksMessage(msg);
   res.sendStatus(200);
 });
+
+const ACTIVE_TIMEOUT_MS = 5000;
+const tracksById = new Map();
+
+function formatTs(ts) {
+  return new Date(ts).toISOString().replace("T", " ").replace("Z", "");
+}
+
+function formatDuration(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(h)}:${pad(m)}:${pad(s)}`;
+}
+
+function handleTracksMessage(msg) {
+  if (!msg || !Array.isArray(msg.tracks)) return;
+  const now = Date.now();
+  for (const t of msg.tracks) {
+    if (t?.id == null) continue;
+    const id = String(t.id);
+    const existing = tracksById.get(id);
+    if (existing) {
+      existing.lastSeen = now;
+    } else {
+      tracksById.set(id, { firstSeen: now, lastSeen: now });
+    }
+  }
+}
+
+function flushInactive(now = Date.now()) {
+  for (const [id, info] of tracksById) {
+    if (now - info.lastSeen > ACTIVE_TIMEOUT_MS) {
+      const start = formatTs(info.firstSeen);
+      const end = formatTs(info.lastSeen);
+      const duration = formatDuration(info.lastSeen - info.firstSeen);
+      console.log(`ID ${id} from ${start} to ${end} duration ${duration}`);
+      tracksById.delete(id);
+    }
+  }
+}
+
+setInterval(() => flushInactive(), 1000).unref();
 
 const server = http.createServer(app);
 const wss = new WebSocket.Server({
@@ -33,7 +78,7 @@ wss.on("connection", (socket) => {
     try {
       const msg = JSON.parse(data.toString());
       if (msg?.type === "tracks") {
-        console.log("frame", msg.frame_id, "tracks:", msg.tracks?.length ?? 0);
+        handleTracksMessage(msg);
       } else if (msg?.type === "hello") {
         console.log("WS hello");
       }
