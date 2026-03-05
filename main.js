@@ -23,7 +23,7 @@ const MODEL_URL = "./yolov8n.onnx"; // put your model file here
 const INPUT_SIZE = 640;
 
 // YOLO postprocess thresholds:
-const CONF_THRESH = 0.9;
+const CONF_THRESH = 0.8;
 const NMS_IOU = 0.45;
 
 // Only keep class 0 = person for COCO YOLOv8
@@ -79,22 +79,22 @@ function closeWS() {
 }
 
 async function sendTracks(tracks, id) {
+  const trackPayloads = tracks.map(t => ({
+    id: t.id,
+    bbox: t.bbox,
+    score: t.score,
+    cls: t.cls,
+    image: cropTrackImage(video, t.bbox),
+  }));
+
   const payload = {
     type: "tracks",
     ts: Date.now(),
     frame_id: id,
-    tracks: tracks.map(t => ({
-      id: t.id,
-      bbox: t.bbox,
-      score: t.score,
-      cls: t.cls
-    }))
+    tracks: trackPayloads
   };
 
   try {
-    if (tracks.length > 0) {
-      payload.image = canvas.toDataURL("image/jpeg", 0.6);
-    }
     if (ENABLE_WS && ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(payload));
       return;
@@ -107,6 +107,25 @@ async function sendTracks(tracks, id) {
   } catch (e) {
     console.error("send error", e);
   }
+}
+
+function cropTrackImage(videoEl, bbox) {
+  const [x1, y1, x2, y2] = bbox;
+  const sx = Math.max(0, Math.floor(x1));
+  const sy = Math.max(0, Math.floor(y1));
+  const sw = Math.max(1, Math.floor(x2 - x1));
+  const sh = Math.max(1, Math.floor(y2 - y1));
+  if (!videoEl.videoWidth || !videoEl.videoHeight) return null;
+  const w = Math.min(sw, videoEl.videoWidth - sx);
+  const h = Math.min(sh, videoEl.videoHeight - sy);
+  if (w <= 0 || h <= 0) return null;
+
+  const off = document.createElement("canvas");
+  off.width = w;
+  off.height = h;
+  const octx = off.getContext("2d");
+  octx.drawImage(videoEl, sx, sy, w, h, 0, 0, w, h);
+  return off.toDataURL("image/jpeg", 0.6);
 }
 
 // --------- Utils ----------

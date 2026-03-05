@@ -72,10 +72,10 @@ function handleTracksMessage(msg) {
     const existing = tracksById.get(id);
     if (existing) {
       existing.lastSeen = now;
-      if (msg.image) existing.lastImage = msg.image;
+      if (t.image) existing.lastImage = t.image;
     } else {
-      tracksById.set(id, { firstSeen: now, lastSeen: now, lastImage: msg.image });
-      saveSnapshot(id, "start", now, msg.image);
+      tracksById.set(id, { firstSeen: now, lastSeen: now, lastImage: t.image });
+      saveSnapshot(id, "start", now, t.image);
     }
   }
 }

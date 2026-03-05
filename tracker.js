@@ -51,10 +51,10 @@ function greedyMatch(tracks, dets, iouThresh) {
 
 export class ByteTrackLite {
   constructor({
-    highThresh = 0.6,
-    lowThresh = 0.3,
+    highThresh = 0.5,
+    lowThresh = 0.2,
     iouThresh = 0.2,
-    maxLost = 300, // frames to keep "lost" tracks before deleting
+    maxLost = 180, // frames to keep "lost" tracks before deleting
   } = {}) {
     this.highThresh = highThresh;
     this.lowThresh = lowThresh;
@@ -132,7 +132,7 @@ export class ByteTrackLite {
     // 3) prune tracks lost too long
     this.tracks = this.tracks.filter(t => t.lostFrames <= this.maxLost);
 
-    // return all tracks (active + lost) so UI can decide how to render
-    return this.tracks.slice();
+    // return active tracks only
+    return this.tracks.filter(t => t.state === "active");
   }
 }
