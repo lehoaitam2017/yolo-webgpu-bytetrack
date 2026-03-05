@@ -51,9 +51,9 @@ function greedyMatch(tracks, dets, iouThresh) {
 
 export class ByteTrackLite {
   constructor({
-    highThresh = 0.35,
-    lowThresh = 0.1,
-    iouThresh = 0.15,
+    highThresh = 0.6,
+    lowThresh = 0.3,
+    iouThresh = 0.2,
     maxLost = 300, // frames to keep "lost" tracks before deleting
   } = {}) {
     this.highThresh = highThresh;
