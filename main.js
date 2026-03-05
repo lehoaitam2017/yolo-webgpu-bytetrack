@@ -20,7 +20,7 @@ import { ByteTrackLite } from "./tracker.js";
 
 // --------- Config ----------
 const MODEL_URL = "./yolov8n.onnx"; // put your model file here
-const INPUT_SIZE = 512;
+const INPUT_SIZE = 640;
 
 // YOLO postprocess thresholds:
 const CONF_THRESH = 0.25;
@@ -96,6 +96,9 @@ async function sendTracks(tracks, id) {
   };
 
   try {
+    if (tracks.length > 0) {
+      payload.image = canvas.toDataURL("image/jpeg", 0.6);
+    }
     if (ENABLE_WS && ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(payload));
       return;

@@ -1,6 +1,8 @@
 const http = require("http");
 const express = require("express");
 const WebSocket = require("ws");
+const fs = require("fs");
+const path = require("path");
 
 const app = express();
 
@@ -21,6 +23,8 @@ app.post("/tracks", (req, res) => {
 });
 
 const ACTIVE_TIMEOUT_MS = 5000;
+const SNAPSHOT_DIR = path.join(__dirname, "snapshots");
+fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
 const tracksById = new Map();
 
 function formatTs(ts) {
@@ -36,6 +40,18 @@ function formatDuration(ms) {
   return `${pad(h)}:${pad(m)}:${pad(s)}`;
 }
 
+function saveSnapshot(id, tag, ts, dataUrl) {
+  if (!dataUrl || typeof dataUrl !== "string") return;
+  const m = dataUrl.match(/^data:image\/jpeg;base64,(.+)$/);
+  if (!m) return;
+  const buf = Buffer.from(m[1], "base64");
+  const safeId = String(id).replace(/[^a-zA-Z0-9_-]/g, "_");
+  const file = path.join(SNAPSHOT_DIR, `${safeId}_${tag}_${ts}.jpg`);
+  fs.writeFile(file, buf, (err) => {
+    if (err) console.warn("snapshot write failed", err.message);
+  });
+}
+
 function handleTracksMessage(msg) {
   if (!msg || !Array.isArray(msg.tracks)) return;
   const now = Date.now();
@@ -45,8 +61,10 @@ function handleTracksMessage(msg) {
     const existing = tracksById.get(id);
     if (existing) {
       existing.lastSeen = now;
+      if (msg.image) existing.lastImage = msg.image;
     } else {
-      tracksById.set(id, { firstSeen: now, lastSeen: now });
+      tracksById.set(id, { firstSeen: now, lastSeen: now, lastImage: msg.image });
+      saveSnapshot(id, "start", now, msg.image);
     }
   }
 }
@@ -58,6 +76,7 @@ function flushInactive(now = Date.now()) {
       const end = formatTs(info.lastSeen);
       const duration = formatDuration(info.lastSeen - info.firstSeen);
       console.log(`ID ${id} from ${start} to ${end} duration ${duration}`);
+      saveSnapshot(id, "end", info.lastSeen, info.lastImage);
       tracksById.delete(id);
     }
   }
