@@ -38,7 +38,8 @@ const tracker = new ByteTrackLite({
 
 console.log("main.js loaded ✅");
 
-// WebSocket
+// WebSocket (optional; disabled by default because server.js is HTTP-only)
+const ENABLE_WS = false;
 const WS_URL = "ws://localhost:8080";
 
 // --------- DOM ----------
@@ -61,7 +62,10 @@ function connectWS(url = WS_URL) {
   }
   ws = new WebSocket(url);
 
-  ws.onopen = () => console.log("WS connected:", url);
+  ws.onopen = () => {
+    console.log("WS connected ✅");
+    ws.send(JSON.stringify({ type: "hello", ts: Date.now() }));
+  };
   ws.onerror = (e) => console.error("WS error:", e);
   ws.onclose = () => console.log("WS closed");
 }
@@ -73,21 +77,27 @@ function closeWS() {
   ws = null;
 }
 
-function sendTracks(tracks) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
-
+async function sendTracks(tracks) {
   const payload = {
     ts: Date.now(),
     frame_id: frameId++,
     tracks: tracks.map(t => ({
       id: t.id,
-      bbox: t.bbox,     // [x1,y1,x2,y2] in pixels (canvas coords)
+      bbox: t.bbox,
       score: t.score,
       cls: t.cls
     }))
   };
 
-  ws.send(JSON.stringify(payload));
+  try {
+    await fetch("http://127.0.0.1:8080/tracks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  } catch (e) {
+    console.error("send error", e);
+  }
 }
 
 // --------- Utils ----------
@@ -388,7 +398,7 @@ startBtn.onclick = async () => {
     frameId = 0;
 
     // Connect WebSocket (non-blocking)
-    connectWS(WS_URL);
+    if (ENABLE_WS) connectWS(WS_URL);
 
     if (!session) await initOrt();
     await startCamera();
