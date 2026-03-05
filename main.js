@@ -53,8 +53,8 @@ const FACE_REID_ENABLED = true;
 const FACE_MODEL_URL = "./faceNet.onnx";
 const FACE_INPUT_W = 160;
 const FACE_INPUT_H = 160;
-const FACE_MATCH_THRESHOLD = 0.6;
-const FACE_UPDATE_EVERY_FRAMES = 10;
+const FACE_MATCH_THRESHOLD = 0.55;
+const FACE_UPDATE_EVERY_FRAMES = 4;
 const FACE_GALLERY_TTL_MS = 30000;
 
 console.log("main.js loaded ✅");
@@ -225,10 +225,10 @@ function getFaceCrop(bbox) {
   const [x1, y1, x2, y2] = bbox;
   const w = x2 - x1;
   const h = y2 - y1;
-  const fx1 = x1 + w * 0.2;
-  const fx2 = x2 - w * 0.2;
-  const fy1 = y1 + h * 0.05;
-  const fy2 = y1 + h * 0.45;
+  const fx1 = x1 + w * 0.1;
+  const fx2 = x2 - w * 0.1;
+  const fy1 = y1 + h * 0.0;
+  const fy2 = y1 + h * 0.6;
   return [fx1, fy1, fx2, fy2];
 }
 
