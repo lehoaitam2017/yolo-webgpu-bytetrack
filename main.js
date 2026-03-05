@@ -20,6 +20,7 @@ import { ByteTrackLite } from "./tracker.js";
 
 // --------- Config ----------
 const MODEL_URL = "./yolov8n.onnx"; // put your model file here
+const INPUT_SIZE = 512;
 
 // YOLO postprocess thresholds:
 const CONF_THRESH = 0.25;
@@ -30,10 +31,10 @@ const PERSON_CLASS = 0;
 
 // Tracker
 const tracker = new ByteTrackLite({
-  highThresh: 0.45,
-  lowThresh: 0.15,
-  iouThresh: 0.2,
-  maxLost: 180,
+  highThresh: 0.35,
+  lowThresh: 0.1,
+  iouThresh: 0.15,
+  maxLost: 300,
 });
 
 console.log("main.js loaded ✅");
@@ -56,6 +57,8 @@ const statusEl = document.getElementById("status");
 let ws = null;
 let frameId = 0;
 const HOLD_SECONDS = 5;
+const SMOOTH_ALPHA = 0.7;
+const MATCH_IOU = 0.5;
 const boxCache = new Map();
 
 function connectWS(url = WS_URL) {
@@ -352,11 +355,9 @@ function drawTracks(tracks) {
     ctx.strokeStyle = "lime";
     ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
 
-    const first = t.firstSeenTs ?? (t.firstSeenTs = Date.now());
+    const first = t.firstSeenTs ?? Date.now();
     const last = t.lastSeenTs ?? Date.now();
-    const now = isLost ? last : Date.now();
-    if (!isLost) t.lastSeenTs = now;
-    const seconds = Math.max(0, Math.floor((now - first) / 1000));
+    const seconds = Math.max(0, Math.floor((last - first) / 1000));
     const label = `ID ${t.id} ${seconds}s ${(t.score * 100).toFixed(0)}%`;
     const tw = ctx.measureText(label).width;
 
@@ -368,15 +369,49 @@ function drawTracks(tracks) {
   }
 }
 
+function smoothBbox(prev, next, alpha) {
+  const out = [];
+  for (let i = 0; i < 4; i++) {
+    out[i] = prev[i] * alpha + next[i] * (1 - alpha);
+  }
+  return out;
+}
+
+function findBestCacheMatch(bbox, usedIds) {
+  let bestId = null;
+  let bestIou = 0;
+  for (const [id, info] of boxCache) {
+    if (usedIds.has(id)) continue;
+    const v = iou(info.bbox, bbox);
+    if (v > bestIou) {
+      bestIou = v;
+      bestId = id;
+    }
+  }
+  return bestIou >= MATCH_IOU ? bestId : null;
+}
+
 function updateBoxCache(tracks, curFrameId, holdFrames) {
+  const usedIds = new Set();
   for (const t of tracks) {
-    boxCache.set(t.id, {
-      bbox: t.bbox,
+    const matchId = findBestCacheMatch(t.bbox, usedIds);
+    const id = matchId ?? t.id;
+    usedIds.add(id);
+
+    const existing = boxCache.get(id);
+    const now = Date.now();
+    const firstSeenTs = existing?.firstSeenTs ?? now;
+    const lastSeenTs = now;
+    const bbox = existing ? smoothBbox(existing.bbox, t.bbox, SMOOTH_ALPHA) : t.bbox;
+
+    boxCache.set(id, {
+      id,
+      bbox,
       score: t.score,
       cls: t.cls,
       state: t.state,
-      firstSeenTs: t.firstSeenTs,
-      lastSeenTs: t.lastSeenTs,
+      firstSeenTs,
+      lastSeenTs,
       lastSeenFrame: curFrameId,
     });
   }
@@ -420,7 +455,7 @@ async function loop() {
   const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
 
   // Preprocess
-  const meta = letterboxToSquare(frame, 640);
+  const meta = letterboxToSquare(frame, INPUT_SIZE);
   const inputTensor = imageDataToTensor(meta.boxed);
 
   // Inference
