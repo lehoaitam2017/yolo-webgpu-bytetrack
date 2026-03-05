@@ -85,9 +85,12 @@ function flushInactive(now = Date.now()) {
     if (now - info.lastSeen > ACTIVE_TIMEOUT_MS) {
       const start = formatTs(info.firstSeen);
       const end = formatTs(info.lastSeen);
-      const duration = formatDuration(info.lastSeen - info.firstSeen);
-      console.log(`ID ${id} from ${start} to ${end} duration ${duration}`);
-      saveSnapshot(id, "end", info.lastSeen, info.lastImage);
+      const durationMs = info.lastSeen - info.firstSeen;
+      if (durationMs >= 1000) {
+        const duration = formatDuration(durationMs);
+        console.log(`ID ${id} from ${start} to ${end} duration ${duration}`);
+        saveSnapshot(id, "end", info.lastSeen, info.lastImage);
+      }
       tracksById.delete(id);
     }
   }
