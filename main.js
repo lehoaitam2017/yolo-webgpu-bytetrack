@@ -37,6 +37,17 @@ const tracker = new ByteTrackLite({
   maxLost: 300,
 });
 
+// ReID (ONNX, offline model file)
+const REID_ENABLED = true;
+const REID_MODEL_URL = "./reid.onnx";
+const REID_INPUT_W = 64;
+const REID_INPUT_H = 128;
+const REID_MEAN = [0.5, 0.5, 0.5];
+const REID_STD = [0.5, 0.5, 0.5];
+const REID_MATCH_THRESHOLD = 0.8;
+const REID_UPDATE_EVERY_FRAMES = 10;
+const REID_GALLERY_TTL_MS = 20000;
+
 console.log("main.js loaded ✅");
 
 // WebSocket (enabled; server.js supports WS)
@@ -56,6 +67,18 @@ const statusEl = document.getElementById("status");
 // --------- WebSocket State ----------
 let ws = null;
 let frameId = 0;
+
+// --------- ReID State ----------
+let reidSession = null;
+let reidEnabled = REID_ENABLED;
+const reidCanvas = document.createElement("canvas");
+reidCanvas.width = REID_INPUT_W;
+reidCanvas.height = REID_INPUT_H;
+const reidCtx = reidCanvas.getContext("2d", { willReadFrequently: true });
+const reidIdByTrackId = new Map();
+const reidGallery = new Map(); // reidId -> { vec, lastSeen }
+const trackIdLastEmbedFrame = new Map();
+let nextReidId = 1;
 
 function connectWS(url = WS_URL) {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
@@ -78,9 +101,139 @@ function closeWS() {
   ws = null;
 }
 
+function normalizeVec(v) {
+  let sum = 0;
+  for (let i = 0; i < v.length; i++) sum += v[i] * v[i];
+  if (sum <= 0) return v;
+  const inv = 1 / Math.sqrt(sum);
+  for (let i = 0; i < v.length; i++) v[i] *= inv;
+  return v;
+}
+
+function cosineSim(a, b) {
+  let dot = 0;
+  for (let i = 0; i < a.length; i++) dot += a[i] * b[i];
+  return dot;
+}
+
+async function initReid() {
+  try {
+    reidSession = await ort.InferenceSession.create(REID_MODEL_URL, {
+      executionProviders: ["wasm"],
+      graphOptimizationLevel: "all",
+    });
+    console.log("ReID model loaded ✅");
+  } catch (e) {
+    console.warn("ReID model load failed, disabling ReID", e);
+    reidEnabled = false;
+  }
+}
+
+function imageDataToReidTensor(imageData) {
+  const { data, width: W, height: H } = imageData;
+  const float = new Float32Array(1 * 3 * H * W);
+  let p = 0;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4;
+      const r = data[i] / 255;
+      const g = data[i + 1] / 255;
+      const b = data[i + 2] / 255;
+      float[p + 0 * H * W] = (r - REID_MEAN[0]) / REID_STD[0];
+      float[p + 1 * H * W] = (g - REID_MEAN[1]) / REID_STD[1];
+      float[p + 2 * H * W] = (b - REID_MEAN[2]) / REID_STD[2];
+      p++;
+    }
+  }
+  return new ort.Tensor("float32", float, [1, 3, H, W]);
+}
+
+async function getReidEmbedding(bbox) {
+  if (!reidSession || !reidEnabled) return null;
+  if (!video.videoWidth || !video.videoHeight) return null;
+  const [x1, y1, x2, y2] = bbox;
+  const sx = Math.max(0, Math.floor(x1));
+  const sy = Math.max(0, Math.floor(y1));
+  const sw = Math.max(1, Math.floor(x2 - x1));
+  const sh = Math.max(1, Math.floor(y2 - y1));
+  const w = Math.min(sw, video.videoWidth - sx);
+  const h = Math.min(sh, video.videoHeight - sy);
+  if (w <= 0 || h <= 0) return null;
+
+  reidCtx.drawImage(video, sx, sy, w, h, 0, 0, REID_INPUT_W, REID_INPUT_H);
+  const imageData = reidCtx.getImageData(0, 0, REID_INPUT_W, REID_INPUT_H);
+  const input = imageDataToReidTensor(imageData);
+  const feeds = { [reidSession.inputNames[0]]: input };
+  const results = await reidSession.run(feeds);
+  const outTensor = results[reidSession.outputNames[0]];
+  return normalizeVec(new Float32Array(outTensor.data));
+}
+
+function updateGallery(reidId, vec, now) {
+  const existing = reidGallery.get(reidId);
+  if (!existing) {
+    reidGallery.set(reidId, { vec, lastSeen: now });
+    return;
+  }
+  const mixed = new Float32Array(vec.length);
+  for (let i = 0; i < vec.length; i++) {
+    mixed[i] = existing.vec[i] * 0.8 + vec[i] * 0.2;
+  }
+  reidGallery.set(reidId, { vec: normalizeVec(mixed), lastSeen: now });
+}
+
+function findBestReid(vec) {
+  let bestId = null;
+  let bestScore = -1;
+  for (const [id, info] of reidGallery) {
+    const score = cosineSim(vec, info.vec);
+    if (score > bestScore) {
+      bestScore = score;
+      bestId = id;
+    }
+  }
+  return bestScore >= REID_MATCH_THRESHOLD ? bestId : null;
+}
+
+function pruneReidGallery(now) {
+  for (const [id, info] of reidGallery) {
+    if (now - info.lastSeen > REID_GALLERY_TTL_MS) {
+      reidGallery.delete(id);
+    }
+  }
+}
+
+async function assignReidIds(tracks, curFrameId) {
+  if (!reidEnabled || !reidSession) return tracks;
+  const now = Date.now();
+  for (const t of tracks) {
+    let reidId = reidIdByTrackId.get(t.id);
+    const lastFrame = trackIdLastEmbedFrame.get(t.id) ?? -Infinity;
+    const shouldUpdate = !reidId || (curFrameId - lastFrame) >= REID_UPDATE_EVERY_FRAMES;
+    if (shouldUpdate) {
+      const vec = await getReidEmbedding(t.bbox);
+      if (vec) {
+        if (!reidId) {
+          const match = findBestReid(vec);
+          reidId = match ?? nextReidId++;
+          reidIdByTrackId.set(t.id, reidId);
+        }
+        updateGallery(reidId, vec, now);
+        trackIdLastEmbedFrame.set(t.id, curFrameId);
+      } else if (!reidId) {
+        reidId = nextReidId++;
+        reidIdByTrackId.set(t.id, reidId);
+      }
+    }
+    t.displayId = reidId ?? t.id;
+  }
+  pruneReidGallery(now);
+  return tracks;
+}
+
 async function sendTracks(tracks, id) {
   const trackPayloads = tracks.map(t => ({
-    id: t.id,
+    id: t.displayId ?? t.id,
     bbox: t.bbox,
     score: t.score,
     cls: t.cls,
@@ -380,7 +533,8 @@ function drawTracks(tracks) {
     if (t.firstSeenTs == null) t.firstSeenTs = now;
     t.lastSeenTs = now;
     const seconds = Math.max(0, Math.floor((t.lastSeenTs - t.firstSeenTs) / 1000));
-    const label = `ID ${t.id} ${seconds}s ${(t.score * 100).toFixed(0)}%`;
+    const displayId = t.displayId ?? t.id;
+    const label = `ID ${displayId} ${seconds}s ${(t.score * 100).toFixed(0)}%`;
     const tw = ctx.measureText(label).width;
 
     ctx.fillStyle = "rgba(0,0,0,0.6)";
@@ -442,7 +596,7 @@ async function loop() {
   const finalDets = keepIdx.map(i => dets[i]);
 
   // Track
-  const tracks = tracker.update(finalDets);
+  const tracks = await assignReidIds(tracker.update(finalDets), curFrameId);
 
   // Draw overlays
   drawTracks(tracks);
@@ -465,6 +619,7 @@ startBtn.onclick = async () => {
     if (ENABLE_WS) connectWS(WS_URL);
 
     if (!session) await initOrt();
+    if (reidEnabled && !reidSession) await initReid();
     await startCamera();
 
     setStatus("running...");
